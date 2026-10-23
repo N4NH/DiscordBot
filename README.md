@@ -1,9 +1,5 @@
 # 🤖 Discord All-in-One Bot
 
-Bot Discord đa chức năng được phát triển bằng Python (`discord.py 2.x`), hỗ trợ đầy đủ các tính năng giải trí, hệ thống rạp chiếu phim, AI chatbot và nghe nhạc đa nền tảng chuẩn Jockey Music.
-
----
-
 ## 🌟 Tính Năng Nổi Bật
 
 ### 🎵 1. Hệ Thống Âm Nhạc Đa Nền Tảng (Jockey & SoundCloud Engine)
