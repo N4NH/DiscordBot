@@ -583,7 +583,7 @@ class GuildPlayer:
         self.guild = guild
         self.queue: List[Song] = []
         self.current: Optional[Song] = None
-        self.voice_client: Optional[discord.VoiceClient] = None
+        self._voice_client: Optional[discord.VoiceClient] = None
         self.text_channel: Optional[discord.abc.Messageable] = None
         self.volume: float = 1.0
         self.loop_mode: str = "off"  # "off", "song", "queue"
@@ -593,6 +593,19 @@ class GuildPlayer:
         
         self.idle_task: Optional[asyncio.Task] = None
         self._lock = asyncio.Lock()
+
+    @property
+    def voice_client(self) -> Optional[discord.VoiceClient]:
+        if self._voice_client and self._voice_client.is_connected():
+            return self._voice_client
+        if self.guild.voice_client and self.guild.voice_client.is_connected():
+            self._voice_client = self.guild.voice_client
+            return self._voice_client
+        return None
+
+    @voice_client.setter
+    def voice_client(self, vc: Optional[discord.VoiceClient]):
+        self._voice_client = vc
 
     @property
     def is_playing(self) -> bool:
@@ -606,6 +619,10 @@ class GuildPlayer:
         if not self.voice_client or not self.voice_client.is_connected():
             self.voice_client = await channel.connect(reconnect=True, timeout=20.0)
         elif self.voice_client.channel != channel:
+            # Kiểm tra nếu kênh cũ đang có người nghe thì không cho phép chuyển kênh (chống cướp bot)
+            human_members = [m for m in self.voice_client.channel.members if not m.bot]
+            if len(human_members) > 0:
+                raise RuntimeError(f"Bot đang được sử dụng ở kênh thoại '{self.voice_client.channel.name}'!")
             await self.voice_client.move_to(channel)
 
     async def disconnect(self):
@@ -886,6 +903,33 @@ class MusicCog(commands.Cog, name="Music"):
                             await player.disconnect()
 
     # ─────────────────────────────────────────────────────────────
+    # VOICE CHANNEL CHECK HELPER
+    # ─────────────────────────────────────────────────────────────
+    async def _check_voice_channel(self, interaction_or_ctx, player: GuildPlayer) -> bool:
+        """Kiểm tra người dùng có đang ở cùng kênh thoại với bot hay không."""
+        is_slash = isinstance(interaction_or_ctx, discord.Interaction)
+        user = interaction_or_ctx.user if is_slash else interaction_or_ctx.author
+
+        if not user.voice or not user.voice.channel:
+            msg = "❌ Bạn cần tham gia một kênh đàm thoại (Voice Channel) để thực hiện thao tác này!"
+            if is_slash:
+                await interaction_or_ctx.response.send_message(msg, ephemeral=True)
+            else:
+                await interaction_or_ctx.reply(msg)
+            return False
+
+        if player.voice_client and player.voice_client.is_connected() and player.voice_client.channel:
+            if player.voice_client.channel != user.voice.channel:
+                msg = f"❌ Bạn phải ở cùng kênh thoại ({player.voice_client.channel.mention}) với bot để thao tác!"
+                if is_slash:
+                    await interaction_or_ctx.response.send_message(msg, ephemeral=True)
+                else:
+                    await interaction_or_ctx.reply(msg)
+                return False
+
+        return True
+
+    # ─────────────────────────────────────────────────────────────
     # CORE PLAY LOGIC
     # ─────────────────────────────────────────────────────────────
     async def _handle_play(
@@ -907,13 +951,29 @@ class MusicCog(commands.Cog, name="Music"):
                 await interaction_or_ctx.reply(msg)
             return
 
+        player = self.get_player(guild)
+
+        # Chống cướp bot: Kiểm tra nếu bot đang ở trong kênh thoại khác và đang có người nghe
+        if player.voice_client and player.voice_client.is_connected() and player.voice_client.channel:
+            if player.voice_client.channel != user.voice.channel:
+                human_members = [m for m in player.voice_client.channel.members if not m.bot]
+                if len(human_members) > 0:
+                    msg = f"❌ Bot đang được sử dụng ở kênh thoại **{player.voice_client.channel.name}**! Bạn hãy vào đó nghe cùng hoặc chờ mọi người dùng xong nhé."
+                    if is_slash:
+                        await interaction_or_ctx.response.send_message(msg, ephemeral=True)
+                    else:
+                        await interaction_or_ctx.reply(msg)
+                    return
+                else:
+                    # Kênh cũ không còn ai nghe, dừng bài cũ (nếu có) trước khi bot chuyển sang kênh mới
+                    await player.stop()
+
         # Defer interaction vì tìm kiếm yt-dlp có thể mất 1-3 giây
         if is_slash:
             await interaction_or_ctx.response.defer()
         else:
             loading_msg = await interaction_or_ctx.send("🔍 Đang tìm kiếm và xử lý âm thanh...")
 
-        player = self.get_player(guild)
         player.text_channel = channel
 
         # Kết nối vào voice
@@ -1034,6 +1094,8 @@ class MusicCog(commands.Cog, name="Music"):
     @app_commands.command(name="pause", description="Tạm dừng phát nhạc")
     async def slash_pause(self, interaction: discord.Interaction):
         player = self.get_player(interaction.guild)
+        if not await self._check_voice_channel(interaction, player):
+            return
         if not player.is_playing:
             await interaction.response.send_message("❌ Hiện không có bài hát nào đang phát!", ephemeral=True)
             return
@@ -1044,6 +1106,8 @@ class MusicCog(commands.Cog, name="Music"):
     @app_commands.command(name="resume", description="Tiếp tục phát nhạc")
     async def slash_resume(self, interaction: discord.Interaction):
         player = self.get_player(interaction.guild)
+        if not await self._check_voice_channel(interaction, player):
+            return
         if not player.is_paused:
             await interaction.response.send_message("❌ Nhạc không ở trạng thái tạm dừng!", ephemeral=True)
             return
@@ -1054,6 +1118,8 @@ class MusicCog(commands.Cog, name="Music"):
     @app_commands.command(name="skip", description="Bỏ qua bài hát hiện tại")
     async def slash_skip(self, interaction: discord.Interaction):
         player = self.get_player(interaction.guild)
+        if not await self._check_voice_channel(interaction, player):
+            return
         if not player.current:
             await interaction.response.send_message("❌ Không có bài hát nào đang phát!", ephemeral=True)
             return
@@ -1064,6 +1130,8 @@ class MusicCog(commands.Cog, name="Music"):
     @app_commands.command(name="stop", description="Dừng phát nhạc và xóa toàn bộ hàng chờ")
     async def slash_stop(self, interaction: discord.Interaction):
         player = self.get_player(interaction.guild)
+        if not await self._check_voice_channel(interaction, player):
+            return
         await player.stop()
         await interaction.response.send_message("⏹️ Đã dừng phát nhạc và làm sạch hàng chờ!")
 
@@ -1088,6 +1156,8 @@ class MusicCog(commands.Cog, name="Music"):
     @app_commands.describe(percent="Mức âm lượng từ 1 đến 150")
     async def slash_volume(self, interaction: discord.Interaction, percent: app_commands.Range[int, 1, 150]):
         player = self.get_player(interaction.guild)
+        if not await self._check_voice_channel(interaction, player):
+            return
         await player.set_volume(percent / 100.0)
         await interaction.response.send_message(f"🔊 Đã điều chỉnh âm lượng sang: **{percent}%**")
         await player.update_player_message()
@@ -1101,6 +1171,8 @@ class MusicCog(commands.Cog, name="Music"):
     ])
     async def slash_loop(self, interaction: discord.Interaction, mode: app_commands.Choice[str]):
         player = self.get_player(interaction.guild)
+        if not await self._check_voice_channel(interaction, player):
+            return
         player.loop_mode = mode.value
         mode_names = {"off": "Tắt", "song": "Lặp bài hiện tại", "queue": "Lặp toàn bộ hàng chờ"}
         await interaction.response.send_message(f"🔁 Đã chuyển chế độ lặp sang: **{mode_names[mode.value]}**")
@@ -1109,6 +1181,8 @@ class MusicCog(commands.Cog, name="Music"):
     @app_commands.command(name="shuffle", description="Trộn ngẫu nhiên danh sách phát trong hàng chờ")
     async def slash_shuffle(self, interaction: discord.Interaction):
         player = self.get_player(interaction.guild)
+        if not await self._check_voice_channel(interaction, player):
+            return
         if len(player.queue) < 2:
             await interaction.response.send_message("❌ Cần ít nhất 2 bài trong hàng chờ để trộn!", ephemeral=True)
             return
@@ -1120,6 +1194,8 @@ class MusicCog(commands.Cog, name="Music"):
     @app_commands.describe(index="Vị trí của bài hát trong lệnh /queue (Bắt đầu từ 1)")
     async def slash_remove(self, interaction: discord.Interaction, index: int):
         player = self.get_player(interaction.guild)
+        if not await self._check_voice_channel(interaction, player):
+            return
         if not (1 <= index <= len(player.queue)):
             await interaction.response.send_message(f"❌ Vị trí không hợp lệ! Hàng chờ hiện có {len(player.queue)} bài.", ephemeral=True)
             return
@@ -1129,6 +1205,11 @@ class MusicCog(commands.Cog, name="Music"):
     @app_commands.command(name="disconnect", description="Cho bot rời khỏi kênh đàm thoại")
     async def slash_disconnect(self, interaction: discord.Interaction):
         player = self.get_player(interaction.guild)
+        if not player.voice_client or not player.voice_client.is_connected():
+            await interaction.response.send_message("❌ Bot hiện không ở trong kênh thoại nào!", ephemeral=True)
+            return
+        if not await self._check_voice_channel(interaction, player):
+            return
         await player.disconnect()
         await interaction.response.send_message("👋 Bot đã ngắt kết nối và rời khỏi kênh thoại!")
 
@@ -1158,6 +1239,8 @@ class MusicCog(commands.Cog, name="Music"):
     @commands.command(name="skip", aliases=["s", "next"])
     async def prefix_skip(self, ctx: commands.Context):
         player = self.get_player(ctx.guild)
+        if not await self._check_voice_channel(ctx, player):
+            return
         if not player.current:
             await ctx.send("❌ Không có bài hát nào đang phát!")
             return
@@ -1168,6 +1251,8 @@ class MusicCog(commands.Cog, name="Music"):
     @commands.command(name="pause")
     async def prefix_pause(self, ctx: commands.Context):
         player = self.get_player(ctx.guild)
+        if not await self._check_voice_channel(ctx, player):
+            return
         if not player.is_playing:
             await ctx.send("❌ Hiện không có bài hát nào đang phát!")
             return
@@ -1178,6 +1263,8 @@ class MusicCog(commands.Cog, name="Music"):
     @commands.command(name="resume")
     async def prefix_resume(self, ctx: commands.Context):
         player = self.get_player(ctx.guild)
+        if not await self._check_voice_channel(ctx, player):
+            return
         if not player.is_paused:
             await ctx.send("❌ Nhạc không ở trạng thái tạm dừng!")
             return
@@ -1188,6 +1275,8 @@ class MusicCog(commands.Cog, name="Music"):
     @commands.command(name="stop")
     async def prefix_stop(self, ctx: commands.Context):
         player = self.get_player(ctx.guild)
+        if not await self._check_voice_channel(ctx, player):
+            return
         await player.stop()
         await ctx.send("⏹️ Đã dừng phát nhạc và làm sạch hàng chờ!")
 
@@ -1210,10 +1299,12 @@ class MusicCog(commands.Cog, name="Music"):
 
     @commands.command(name="volume", aliases=["vol"])
     async def prefix_volume(self, ctx: commands.Context, val: int):
+        player = self.get_player(ctx.guild)
+        if not await self._check_voice_channel(ctx, player):
+            return
         if not (1 <= val <= 150):
             await ctx.send("❌ Âm lượng phải nằm trong khoảng từ 1 đến 150!")
             return
-        player = self.get_player(ctx.guild)
         await player.set_volume(val / 100.0)
         await ctx.send(f"🔊 Đã đổi âm lượng sang **{val}%**!")
         await player.update_player_message()
@@ -1221,6 +1312,8 @@ class MusicCog(commands.Cog, name="Music"):
     @commands.command(name="loop")
     async def prefix_loop(self, ctx: commands.Context, mode: Optional[str] = None):
         player = self.get_player(ctx.guild)
+        if not await self._check_voice_channel(ctx, player):
+            return
         if not mode:
             modes = ["off", "song", "queue"]
             mode = modes[(modes.index(player.loop_mode) + 1) % len(modes)]
@@ -1236,6 +1329,8 @@ class MusicCog(commands.Cog, name="Music"):
     @commands.command(name="shuffle")
     async def prefix_shuffle(self, ctx: commands.Context):
         player = self.get_player(ctx.guild)
+        if not await self._check_voice_channel(ctx, player):
+            return
         if len(player.queue) < 2:
             await ctx.send("❌ Cần ít nhất 2 bài trong hàng chờ để trộn!")
             return
@@ -1246,6 +1341,11 @@ class MusicCog(commands.Cog, name="Music"):
     @commands.command(name="leave", aliases=["dc", "disconnect"])
     async def prefix_leave(self, ctx: commands.Context):
         player = self.get_player(ctx.guild)
+        if not player.voice_client or not player.voice_client.is_connected():
+            await ctx.send("❌ Bot hiện không ở trong kênh thoại nào!")
+            return
+        if not await self._check_voice_channel(ctx, player):
+            return
         await player.disconnect()
         await ctx.send("👋 Bot đã rời khỏi kênh thoại!")
 
